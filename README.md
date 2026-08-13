@@ -1,14 +1,25 @@
 # Note Watcher
 
-A tool that detects `@` mentions in Obsidian markdown notes stored in Git and dispatches instructions to configured agents — like [Claude Code](https://docs.anthropic.com/en/docs/claude-code) — that can read, modify, and reorganize your notes directly.
+A tool that detects `@` mentions in Obsidian markdown notes stored in Git and dispatches each instruction to configured agents — like [Claude Code](https://docs.anthropic.com/en/docs/claude-code) — that can read, modify, and reorganize your notes directly.
 
-Write `@agent_name do something` in any note, and Note Watcher dispatches the instruction to the named agent. The agent can edit files, create new notes, restructure content, or make any other changes to your vault. The original instruction is then replaced with a completion marker (an HTML comment, invisible in rendered markdown) so it is never reprocessed:
+Write `@agent_name do something` in any note, and Note Watcher processes all mentions in a note in one run, so multi-`@agent` notes finish together instead of leaving later instructions behind. Each item ends inline with an HTML comment marker such as `@done` or `@error`, so the note records the result where it started:
 
 ```markdown
 <!-- @done agent_name: do something
 Agent response summary goes here.
 /@done -->
 ```
+
+The agent commits its changes back to Git.
+If an instruction fails, Note Watcher can write an error marker instead of `@done`:
+
+```markdown
+<!-- @error agent_name: do something
+Reason for failure goes here.
+/@error -->
+```
+
+`@error` blocks are skipped by the parser (like `@done` blocks), so they are not reprocessed automatically. To retry an instruction, delete the `@error` block and re-add the instruction line.
 
 The real work happens in the commit: the agent's changes to your vault are committed back to Git. The completion comment is just a record that the instruction was processed.
 
@@ -17,7 +28,7 @@ The real work happens in the commit: the agent's changes to your vault are commi
 | Mode | Use case |
 |------|----------|
 | **Daemon** | Real-time file watching on macOS via a LaunchAgent |
-| **GitHub Action** | One-shot batch processing on every push that changes `.md` files |
+| **GitHub Action** | One-shot processing of all known instructions on every push that changes `.md` files |
 
 ## Requirements
 
@@ -91,10 +102,11 @@ Command agents include a default system prompt that tells the agent about the va
 > The user has left an instruction in the note at {file_path}.
 > Read the note, then modify it as requested by the instruction.
 > If the user asks for changes to a note without specifying which one, apply the changes to the same note that contains the instruction.
+> Preserve the HTML comment markers that Note Watcher uses for pending, done, and error states.
 > After making your changes, commit them to git.
 > Respond with a brief summary of what you did.
 
-This works out of the box — you only need to configure a system prompt if you want different behavior.
+This works out of the box — only configure a different system prompt when a different workflow is needed.
 
 #### Overriding the default prompt
 
@@ -120,6 +132,8 @@ agents:
 ```
 
 You cannot set both `system_prompt` and `system_prompt_file` on the same agent — Note Watcher will raise an error if you do.
+
+Custom prompts and whole-note-editing agents must preserve the HTML comment markers that Note Watcher uses for pending, done, and error states.
 
 #### Template variables
 
@@ -207,7 +221,7 @@ To also remove the log directory:
 
 ## GitHub Action Mode
 
-GitHub Action mode processes all pending `@` instructions across the entire vault in a single batch run. This is useful for vaults stored in a Git repository.
+GitHub Action mode processes all pending `@` instructions across the entire vault in a single run. It claims every known instruction before dispatch, so multi-mention notes complete together instead of stopping after the first failure. Tokenized pending sentinels let interrupted runs recover unfinished work on the next pass, so reruns stay safe and idempotent. Each completed instruction becomes an inline `@done` comment, and each failed instruction becomes an inline `@error` comment. This is useful for vaults stored in a Git repository.
 
 ### CLI usage
 
@@ -225,9 +239,37 @@ To set it up:
 2. Add a `config.yml` to your notes repo (see `examples/github-action/config.example.yml`)
 3. Add your `ANTHROPIC_API_KEY` as a repository secret
 
-The example workflow already includes `permissions: contents: write`, which is required for the action to push processed results back to your repository. If you write your own workflow, make sure to include this permission block.
+The example workflow already includes `permissions: contents: write`. That permission block lets the action push processed results back to the repository. Custom workflows need the same permission block.
+
+The workflow triggers on any push that modifies `.md` files, processes all unprocessed `@` instructions, and commits the agent's changes back to the repository. It uses `[skip ci]` to prevent infinite loops.
+
+The repository also includes `.github/workflows/sync-issues-to-project.yml`, which backfills open issues into Projects v2 project 13 and keeps opened or reopened issues in sync with that project.
+The example workflow also includes a `concurrency` group keyed on the branch, with `cancel-in-progress: false`. This queues runs triggered by rapid, overlapping pushes instead of letting them race to commit at the same time — without it, a push that lands while a prior run is still processing can make that later run's commit fail. If you write your own workflow, include this too:
+
+```yaml
+concurrency:
+  group: note-watcher-${{ github.ref }}
+  cancel-in-progress: false
+```
 
 The workflow triggers on any push that modifies `.md` files, processes all unprocessed `@` instructions, and commits the agent's changes back to your repository. It uses `[skip ci]` to prevent infinite loops.
+
+### Upgrading an existing installation to fix overlapping-push failures
+
+If you installed this workflow before the `concurrency` block above was added, a push with an `@mention` that lands while an earlier `@mention` push is still processing can make the later run fail (issue #28). To fix an existing installation:
+
+1. Open the workflow file you copied into your notes repository (e.g. `.github/workflows/note-watcher.yml`).
+2. Add the `concurrency` block shown above, at the top level of the workflow (alongside `on:` and `permissions:`, not inside `jobs:`):
+   ```yaml
+   concurrency:
+     group: note-watcher-${{ github.ref }}
+     cancel-in-progress: false
+   ```
+   This part only lives in your own workflow file — the action can't set it on your behalf — so it always requires this manual edit, no matter how you reference the action below.
+3. Check how your workflow references the action:
+   - `uses: britt/obsidian-notes-watcher@main` — no further action needed. The other half of the fix (resyncing before processing) lives in `action.yml` itself and takes effect automatically on your next run once it's merged to `main`.
+   - `uses: britt/obsidian-notes-watcher@v0.4.x` (or any other pinned tag/SHA) — bump the pin to a release that includes this fix (v0.4.5 or later) once one is published.
+4. Commit and push the workflow change. No config or vault changes are needed.
 
 See the [Claude Code GitHub Actions documentation](https://docs.anthropic.com/en/docs/claude-code/github-actions) for more on setting up Claude Code in CI.
 
@@ -305,6 +347,29 @@ You'll need to re-run the script if:
 - An OAuth token is revoked or expires
 - You add new services to your gateway
 - Your Google Cloud OAuth app is in "testing" mode (tokens expire after 7 days — publish the app or set it to "internal" for Google Workspace orgs to avoid this)
+
+### Checking Arcade authorization status
+
+Use `note-watcher check-arcade` to see which Arcade services are authorized for a given user ID before running agents:
+
+```bash
+note-watcher check-arcade --user-id you@example.com
+```
+
+To check specific services only, pass `--services` multiple times:
+
+```bash
+note-watcher check-arcade --user-id you@example.com \
+  --services gmail \
+  --services slack
+```
+
+The command prints two sections:
+
+- `Authorized:` services with valid tokens
+- `Needs authorization:` services that require OAuth
+
+It also prints a `python scripts/authorize_arcade.py ...` command that can be used to authorize any missing services. `check-arcade` is informational only and always exits with status code 0.
 
 ### Configuring the MCP server for Claude Code
 
